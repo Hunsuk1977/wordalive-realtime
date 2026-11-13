@@ -16,9 +16,15 @@
  *                 command           → host(s) only
  *                 display:*         → host(s) + controllers (never to other phones)
  *                 anything else     → host(s) only
- *   room events   room:hello        → sent on connect: { hasHost, role }
+ *   room events   room:hello        → sent on connect: { hasHost, role, authed, strict }
+ *                 room:denied       → to a /control remote whose command was dropped in a strict room: { reason }
  *                 room:presence     → to host + controllers when counts change
  *                 room:host         → to non-host sockets when the host appears / leaves: { present }
+ *
+ * Strict rooms (one-time QR pairing): a verified host that connects with ?strict=1 marks
+ * the room strict. While any strict host is connected, a control socket without a valid
+ * control token may only ask for state ("request"); its commands and display:* events are
+ * dropped and answered with room:denied. Rooms without a strict host behave exactly as before.
  *
  * Keepalive: clients send the literal text "ping"; the room auto-replies "pong"
  * without waking (hibernation-friendly, not billed as a message).
@@ -41,6 +47,10 @@ interface Attachment {
   role: Role;
   thumbs: boolean;
   at: number;
+  /** control: presented a valid control token. host: always true (hosts need a token to get in). */
+  authed?: boolean;
+  /** host only: this host asked for strict remote pairing. */
+  strict?: boolean;
 }
 
 const ROLES: Role[] = ["host", "viewer", "display", "control"];
@@ -165,13 +175,21 @@ export default {
     const role = (url.searchParams.get("role") ?? "viewer") as Role;
     if (!ROLES.includes(role)) return new Response("bad role", { status: 400 });
     const needsToken = role === "host" || (role === "control" && env.CONTROL_TOKEN_REQUIRED === "1");
-    if (needsToken && !(await verifyToken(env.RT_SECRET, url.searchParams.get("token"), room, role))) {
+    const token = url.searchParams.get("token");
+    const tokenOk = !!token && (role === "host" || role === "control") && (await verifyToken(env.RT_SECRET, token, room, role));
+    if (needsToken && !tokenOk) {
       return new Response("unauthorized", { status: 401 });
     }
 
     const stub = env.ROOMS.get(env.ROOMS.idFromName(room));
     const fwd = new URL(req.url);
     fwd.searchParams.delete("token");
+    // Only the worker decides these: a client can never claim them itself.
+    const wantsStrict = fwd.searchParams.get("strict") === "1";
+    fwd.searchParams.delete("strict");
+    fwd.searchParams.delete("authed");
+    if (tokenOk) fwd.searchParams.set("authed", "1");
+    if (role === "host" && tokenOk && wantsStrict) fwd.searchParams.set("strict", "1");
     return stub.fetch(new Request(fwd.toString(), req));
   },
 } satisfies ExportedHandler<Env>;
@@ -198,7 +216,13 @@ export class Room implements DurableObject {
     const url = new URL(req.url);
     if (url.pathname === "/__ping") return new Response("ok");
     const role = (url.searchParams.get("role") ?? "viewer") as Role;
-    const att: Attachment = { role, thumbs: url.searchParams.get("thumbs") === "1", at: Date.now() };
+    const att: Attachment = {
+      role,
+      thumbs: url.searchParams.get("thumbs") === "1",
+      at: Date.now(),
+      authed: url.searchParams.get("authed") === "1",
+      strict: role === "host" && url.searchParams.get("strict") === "1",
+    };
     try {
       await this.loadStats(decodeURIComponent(url.pathname.replace(/^\/room\//, "")));
       const st = this.touch();
@@ -211,7 +235,7 @@ export class Room implements DurableObject {
     server.serializeAttachment(att);
 
     const hasHost = this.sockets("host").length > 0;
-    this.sendTo(server, "room:hello", { role, hasHost });
+    this.sendTo(server, "room:hello", { role, hasHost, authed: !!att.authed, strict: this.isStrict() });
     if (role !== "host") await this.sendState(server, att);
     this.schedulePresence();
     this.reportSoon();
@@ -272,6 +296,11 @@ export class Room implements DurableObject {
       await this.sendState(ws, att);
       return;
     }
+    // Strict room: an unpaired remote may watch, never steer.
+    if (att.role === "control" && !att.authed && this.isStrict()) {
+      if (e === "command" || e.startsWith("display:")) this.sendTo(ws, "room:denied", { reason: "pairing-required" });
+      return;
+    }
     if (e.startsWith("display:")) {
       const targets = [...this.sockets("host"), ...this.sockets("control")];
       if (att.role === "control") targets.push(...this.sockets("display"), ...this.sockets("viewer"));
@@ -301,6 +330,17 @@ export class Room implements DurableObject {
 
   private sockets(role: Role): WebSocket[] {
     return this.ctx.getWebSockets(role);
+  }
+
+  /** True while any connected host asked for strict pairing. */
+  private isStrict(): boolean {
+    return this.sockets("host").some((s) => {
+      try {
+        return !!(s.deserializeAttachment() as Attachment).strict;
+      } catch {
+        return false;
+      }
+    });
   }
 
   private nonHost(): WebSocket[] {
@@ -608,5 +648,10 @@ send(vs[0],'display:heartbeat',{id:'p'});send(vs[1],'command',{type:'x'});send(c
 log(host.got['display:heartbeat']===1&&!vs[2].got['display:heartbeat'],'heartbeat 는 호스트에게만');
 log(host.got.command===1&&host.last.command?.type==='next','리모컨 명령만 호스트에 전달, 일반 폰 명령은 차단');
 vs[3].ws.send('ping');await sleep(500);log(vs[3].got.pong===1,'ping→pong 자동응답');
+const sr='selftest-'+Date.now()+':strict';const sh=open(sr,'host',{token:await tok(sec,sr,'host'),strict:'1'});await sh.ready;
+const sa=open(sr,'control');const sp=open(sr,'control',{token:await tok(sec,sr,'control')});await Promise.all([sa.ready,sp.ready]);await sleep(300);
+send(sa,'command',{type:'stopSession'});send(sp,'command',{type:'toggleListen'});await sleep(600);
+log(sh.got.command===1&&sh.last.command?.type==='toggleListen'&&sa.got['room:denied']===1,'QR 연결 모드: 연결 안 된 리모컨 명령 차단, 연결된 리모컨만 전달');
+for(const c of [sh,sa,sp])c.ws.close();
 for(const c of [host,ctl,late,...vs])c.ws.close();out.innerHTML+='\\n끝. 이 화면을 캡처해 보내 주세요.'};
 </script></body></html>`;

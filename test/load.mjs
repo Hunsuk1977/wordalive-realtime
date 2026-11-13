@@ -11,8 +11,8 @@ const VIEWERS = Number(process.env.VIEWERS ?? 50);
 const tok = (room, role, exp = Math.floor(Date.now() / 1000) + 3600) =>
   `${exp}.${crypto.createHmac("sha256", SECRET).update(`${room}|${role}|${exp}`).digest("base64url")}`;
 
-function open(role, { token, thumbs, origin = ORIGIN, room = ROOM } = {}) {
-  const q = new URLSearchParams({ role });
+function open(role, { token, thumbs, origin = ORIGIN, room = ROOM, extra = {} } = {}) {
+  const q = new URLSearchParams({ role, ...extra });
   if (token) q.set("token", token);
   if (thumbs) q.set("thumbs", "1");
   const ws = new WebSocket(`${BASE}/room/${encodeURIComponent(room)}?${q}`, { headers: { Origin: origin } });
@@ -38,8 +38,10 @@ const bad = open("host", { token: "123.bad" }); await bad.ready;
 check("host without valid token rejected", bad.status === 401, `status ${bad.status}`);
 const badOrigin = open("viewer", { origin: "https://evil.example" }); await badOrigin.ready;
 check("foreign origin rejected", badOrigin.status === 403, `status ${badOrigin.status}`);
-const fakeCtl = open("control", { token: tok(ROOM, "host") }); await fakeCtl.ready;
-check("host token cannot be reused as control", fakeCtl.status === 401);
+const fakeCtl = open("control", { token: tok(ROOM, "host") }); const fakeOpen = await fakeCtl.ready; await sleep(200);
+// CONTROL_TOKEN_REQUIRED=1 → 401; off (today) → may connect, but never as a paired remote
+check("host token cannot be reused as control", fakeCtl.status === 401 || (fakeOpen && fakeCtl.frames.find((f) => f.e === "room:hello")?.p?.authed === false), `status ${fakeCtl.status}`);
+try { fakeCtl.ws.close(); } catch {}
 
 // 2. connect
 const host = open("host", { token: tok(ROOM, "host") });
@@ -126,6 +128,47 @@ check("control sees host gone", ctlPres?.host === 0, JSON.stringify(ctlPres));
 const host2 = open("host", { token: tok(ROOM, "host") }); await host2.ready;
 send(host2, "snapshot", { seq: 999, lines: [] }); await sleep(300);
 check("reconnected host resumes stream", viewers.every((v) => v.frames.filter((f) => f.e === "snapshot").at(-1)?.p?.seq === 999));
+
+// 12. strict rooms (one-time QR pairing): unpaired remotes may watch, never steer
+const SR = `owner-${Date.now()}:strict-1`;
+const fakeStrict = open("viewer", { room: SR, extra: { strict: "1", authed: "1" } }); await fakeStrict.ready;
+const sHost = open("host", { room: SR, token: tok(SR, "host"), extra: { strict: "1" } });
+check("strict host connects", await sHost.ready);
+await sleep(200);
+const sHello = sHost.frames.find((f) => f.e === "room:hello")?.p;
+check("strict host greeted as strict", sHello?.strict === true, JSON.stringify(sHello));
+const anon = open("control", { room: SR, extra: { authed: "1" } }); // tries to claim authed itself
+const paired = open("control", { room: SR, token: tok(SR, "control") });
+const expired = open("control", { room: SR, token: tok(SR, "control", Math.floor(Date.now() / 1000) - 5) });
+const sView = open("viewer", { room: SR });
+check("strict-room subscribers connect", (await Promise.all([anon.ready, paired.ready, expired.ready, sView.ready])).every(Boolean));
+await sleep(200);
+check("client cannot claim authed", anon.frames.find((f) => f.e === "room:hello")?.p?.authed === false);
+check("paired remote greeted as authed", paired.frames.find((f) => f.e === "room:hello")?.p?.authed === true);
+send(sHost, "snapshot", { seq: 1, lines: [] }); await sleep(300);
+check("unpaired remote still receives captions", anon.got.snapshot >= 1);
+send(anon, "command", { type: "stopSession" });
+send(expired, "command", { type: "togglePause" });
+send(anon, "display:override", { target: "x" });
+send(paired, "command", { type: "toggleListen" });
+await sleep(400);
+const sCmds = sHost.frames.filter((f) => f.e === "command").map((f) => f.p.type);
+check("strict: only the paired remote's command reaches the host", sCmds.length === 1 && sCmds[0] === "toggleListen", JSON.stringify(sCmds));
+check("strict: unpaired display:* dropped", !sHost.got["display:override"] && !sView.got["display:override"]);
+check("strict: unpaired remote told why", anon.got["room:denied"] === 2 && expired.got["room:denied"] === 1 && !paired.got["room:denied"]);
+send(anon, "request", {}); await sleep(300);
+check("strict: unpaired remote may still request state", anon.got.snapshot >= 2);
+// a host token minted without strict, or a viewer passing strict=1, never makes a room strict
+const NR = `owner-${Date.now()}:plain-1`;
+const nHost = open("host", { room: NR, token: tok(NR, "host") }); await nHost.ready;
+const nAnon = open("control", { room: NR }); await nAnon.ready;
+send(nAnon, "command", { type: "next" }); await sleep(300);
+check("non-strict room unchanged: tokenless remote still works", nHost.got.command === 1 && !nAnon.got["room:denied"]);
+sHost.ws.close(); await sleep(300);
+const sHost2 = open("host", { room: SR, token: tok(SR, "host") }); await sHost2.ready; await sleep(100);
+send(anon, "command", { type: "next" }); await sleep(300);
+check("strictness follows the connected host", sHost2.got.command === 1);
+for (const c of [fakeStrict, anon, paired, expired, sView, nHost, nAnon, sHost2]) try { c.ws.close(); } catch {}
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASSED");
 for (const c of [host2, ctl2, late, ...all]) try { c.ws.close(); } catch {}
