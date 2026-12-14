@@ -1,0 +1,10 @@
+# Pinned to the exact set measured in the evaluation (Python 3.13, CPU only).
+# homr itself is installed from PyPI by version — never copied into this repository.
+homr[cpu]==1.0.0
+onnxruntime==1.32.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+pypdfium2==5.15.2
+rapidocr==3.10.1
+requests==2.34.2

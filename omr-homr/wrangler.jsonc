@@ -1,0 +1,55 @@
+// wordalive-omr — a Worker in front of one Cloudflare Container that runs homr (sheet-music reader).
+// This folder is its own Worker. It is separate from the realtime relay at the repository root:
+// different name, different config, different build (Workers Builds root directory: omr-homr).
+// Config keys follow https://developers.cloudflare.com/containers/configuration/wrangler/ and
+// https://developers.cloudflare.com/workers/wrangler/configuration/#containers (checked 2026-12-14).
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "wordalive-omr",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  // Version / preview URLs are not generated for Workers with Durable Objects anyway.
+  "preview_urls": false,
+  "observability": {
+    "enabled": true
+  },
+  "containers": [
+    {
+      "class_name": "OmrContainer",
+      // The Durable Object policy: the code picks the image and the instance size when it starts the
+      // container (src/index.ts). Wrangler marks the older "default" policy as deprecated, and the
+      // policy of an application can never be changed later, so a new application starts on this one.
+      // (https://developers.cloudflare.com/containers/configuration/scheduling-policy/)
+      // This policy has no max_instances: the code uses ONE named instance, so at most one runs.
+      "scheduling_policy": "durable_object",
+      // Fixed application name, so a later config edit never creates a second application by accident.
+      "name": "wordalive-omr-homr",
+      "images": {
+        "base": {
+          "dockerfile": "./container/Dockerfile",
+          "build_context": "./container"
+        }
+      },
+      "observability": {
+        "enabled": true
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "OMR",
+        "class_name": "OmrContainer"
+      }
+    ]
+  },
+  // New applications declare the Durable Object class with `exports` (SQLite storage), not `migrations`.
+  "exports": {
+    "OmrContainer": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+  // Secret (set in the dashboard, never here): OMR_HOMR_SECRET — at least 16 characters.
+}
