@@ -197,6 +197,7 @@ export async function handleDeckRequest(req: Request, env: DeckEnv, url: URL): P
 const isObj = (v: unknown): v is Json => !!v && typeof v === "object" && !Array.isArray(v);
 const isId = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 64;
 const isKey = (v: unknown): v is string => typeof v === "string" && v.length <= 200 && KEY_RE.test(v);
+const isKeys = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 100 && v.every((k) => typeof k === "string" && k.length <= 100 && k !== "__proto__");
 const isPart = (v: unknown) => v === undefined || v === null || isObj(v);
 const isStamp = (v: unknown): boolean =>
   v === undefined ||
@@ -219,6 +220,9 @@ function isOp(v: unknown): v is Op {
     case "rec":
       return isObj(v.patch);
     case "design":
+      return (v.v === null || isObj(v.v)) && (v.keep === undefined || isKeys(v.keep));
+    case "words":
+      return isObj(v.set) && (v.del === undefined || isKeys(v.del));
     case "orig":
       return v.v === null || isObj(v.v);
     case "stamp":
@@ -633,12 +637,32 @@ export class Deck extends DurableObject<DeckEnv> {
         const s = op.v === null ? null : text(cleanStamp(op.v as Stamp));
         return sql.exec("UPDATE items SET stamp = ? WHERE id = ? RETURNING id", s, op.id).toArray().length > 0;
       }
+      case "words": {
+        // Single fields of the design (someone else may have changed the others); no design = nothing to set them in.
+        const cur = this.part(op.id, "design");
+        if (!cur) return false;
+        for (const [k, v] of Object.entries(op.set as Json)) if (k !== "__proto__") cur[k] = v;
+        for (const k of (op.del as string[] | undefined) ?? []) delete cur[k];
+        this.putPart(op.id, "design", cur);
+        return true;
+      }
       case "design":
-      case "orig":
+      case "orig": {
         // Delete wins: a set to an id that is not there is dropped.
         if (!sql.exec("SELECT 1 FROM items WHERE id = ?", op.id).toArray().length) return false;
-        this.putPart(op.id, op.o, op.v);
+        let v = op.v as Json | null;
+        const keep = op.o === "design" ? (op.keep as string[] | undefined) : undefined;
+        const cur = v && keep?.length ? this.part(op.id, "design") : null;
+        if (v && cur) {
+          v = { ...v };
+          for (const k of keep ?? []) {
+            if (Object.hasOwn(cur, k)) v[k] = cur[k];
+            else delete v[k];
+          }
+        }
+        this.putPart(op.id, op.o, v);
         return true;
+      }
     }
     return false;
   }
@@ -653,6 +677,10 @@ export class Deck extends DurableObject<DeckEnv> {
     );
     this.putPart(it.id, "design", it.design);
     this.putPart(it.id, "orig", it.orig);
+  }
+  private part(id: string, part: "design" | "orig"): Json | null {
+    const r = this.sql.exec<{ v: string }>("SELECT v FROM designs WHERE id = ? AND part = ?", id, part).toArray()[0];
+    return r ? (JSON.parse(r.v) as Json) : null;
   }
   private putPart(id: string, part: "design" | "orig", v: unknown): void {
     if (v === null || v === undefined) this.sql.exec("DELETE FROM designs WHERE id = ? AND part = ?", id, part);

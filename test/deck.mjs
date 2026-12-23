@@ -224,6 +224,21 @@ test("seed, snap, ops echo, since catch-up, dup, nothing-applied ack", async () 
   for (const since of [0, 99]) await connect(owner, { since }).wait("snap");
 });
 
+test("one design, two people: words by field, a look keeps the other person's words", async () => {
+  const { owner, a } = await seeded([item("a", "A", { design: { presetId: "p1", title: "T", body: ["b"] } }), item("n", "B")]);
+  const b = connect(owner, { role: "editor" });
+  await b.wait("snap");
+  a.send({ t: "op", cid: "w1", ops: [{ o: "words", id: "a", set: { title: "A's" } }] });
+  await a.ack("w1");
+  b.send({ t: "op", cid: "w2", ops: [{ o: "design", id: "a", v: { presetId: "p2", title: "T", body: ["b"], boxes: [1] }, keep: ["title", "body", "subtitle"] }] });
+  await b.ack("w2");
+  a.send({ t: "op", cid: "w3", ops: [{ o: "words", id: "a", set: { subtitle: "s" }, del: ["body"] }, { o: "words", id: "n", set: { title: "no design" } }, { o: "words", id: "gone", set: {} }] });
+  assert.equal((await a.ack("w3")).ops.length, 1);
+  assert.deepEqual((await snapshot(owner)).items[0].design, { presetId: "p2", title: "A's", boxes: [1], subtitle: "s" });
+  a.send({ t: "op", cid: "w4", ops: [{ o: "words", id: "a", set: [] }] });
+  assert.equal((await a.ack("w4")).code, "bad");
+});
+
 test("refusals: bad shapes, limits, viewer, unseeded", async () => {
   const { owner, a } = await seeded();
   let n = 0;
