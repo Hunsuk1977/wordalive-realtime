@@ -456,6 +456,106 @@ test("row check: a row saved the old way since the last backup wins; anything un
   await until(() => a.code === 4003, "told");
 });
 
+const newSaved = () => `${newOwner()}.${crypto.randomUUID()}`;
+const backupsOfRoom = (room) => backups.filter((b) => `${b.body.ownerId}.${b.body.deckId}` === room);
+async function seededSaved(items = three()) {
+  const room = newSaved();
+  const a = connect(room);
+  await a.wait("empty");
+  a.send({ t: "seed", title: "Filler saved", items });
+  await a.wait("snap");
+  return { room, a };
+}
+
+test("room keys: a working deck or one saved deck, lower case, nothing else", async () => {
+  const o = newOwner();
+  const d = crypto.randomUUID();
+  for (const bad of [`${o}.`, `.${d}`, `${o}.x`, `${o}.${d}.${d}`, `${o}:${d}`, `${o}/${d}`, `${o}.${d.toUpperCase().replace(/^./, "A")}`, `${o} .${d}`, "diag"]) {
+    const c = connect(encodeURIComponent(bad));
+    assert.equal(await c.ready, false, bad);
+    assert.ok([400, 404].includes(c.status), `${bad}: ${c.status}`);
+  }
+  // A ticket for one room opens no other.
+  const exp = now() + 3600;
+  const sigFor = (room) => hmac(`deck|${room}|u|owner|n|${exp}`);
+  for (const [room, signed] of [[`${o}.${d}`, o], [o, `${o}.${d}`], [`${o}.${crypto.randomUUID()}`, `${o}.${d}`]]) {
+    const c = connect(room, { uid: "u", name: "n", exp, sig: sigFor(signed) });
+    assert.equal(await c.ready, false);
+    assert.equal(c.status, 401);
+  }
+  assert.equal((await call("GET", `${o}.${d}`, "snapshot", undefined, { asOwner: o })).status, 401);
+  assert.equal((await call("GET", `${o}.${d}`, "snapshot")).status, 409);
+});
+
+test("a saved deck is its own room; its backup names and signs the deck", async () => {
+  const { room, a } = await seededSaved();
+  const [o, d] = room.split(".");
+  const w = connect(o);
+  await w.wait("empty");
+  a.send({ t: "op", cid: "s1", ops: [{ o: "title", v: "Renamed" }] });
+  await a.ack("s1");
+  const b = await until(() => backupsOfRoom(room).at(-1)?.body.title === "Renamed" && backupsOfRoom(room).at(-1), "backup");
+  assert.deepEqual(Object.keys(b.body), ["ownerId", "deckId", "seq", "title", "items"]);
+  assert.equal(b.body.deckId, d);
+  const [exp, sig] = b.sig.split(".");
+  assert.equal(sig, hmac(`deck-backup|${room}|${b.body.seq}|${exp}`));
+  assert.equal(w.of("ops").length + w.of("snap").length, 0, "the working deck's room heard nothing");
+  assert.equal((await snapshot(room)).title, "Renamed");
+});
+
+test("the deck was deleted: a backup answered 410 puts the room aside, tabs get 4005, no more tries", async () => {
+  const { room, a } = await seededSaved();
+  const fine = answer;
+  answer = (b) => (`${b.ownerId}.${b.deckId}` === room ? [410, { error: "gone" }] : fine(b));
+  await until(() => a.code === 4005, "told");
+  const n = backupsOfRoom(room).length;
+  await sleep(900);
+  assert.equal(backupsOfRoom(room).length, n);
+  answer = fine;
+  const b = connect(room, { since: 1 });
+  await until(() => b.code === 4005, "a late tab is told, too");
+  assert.equal(b.frames.length, 0);
+  assert.equal((await call("GET", room, "snapshot")).status, 409);
+  // The app read a row again: the deck is there after all.
+  await call("POST", room, "row", { rowAt: new Date().toISOString() });
+  await connect(room).wait("empty");
+});
+
+test("an unexpected 410 or 409 is only a failed backup", async () => {
+  const { room, a } = await seededSaved();
+  const fine = answer;
+  let k = 0;
+  const odd = [[410, "<html>"], [409, { error: "other" }]];
+  answer = (b) => (`${b.ownerId}.${b.deckId}` === room && k < odd.length ? odd[k++] : fine(b));
+  await until(() => k === 2 && backupsOfRoom(room).length >= 3, "retried");
+  answer = fine;
+  assert.equal(a.code, null);
+});
+
+test("deleted by the app: /gone tells at once and counts who had it open", async () => {
+  const { room, a } = await seededSaved();
+  const v = connect(room, { role: "viewer" });
+  await v.wait("snap");
+  assert.equal((await call("POST", room, "gone", {}, { asOwner: room.split(".")[0] })).status, 401);
+  assert.deepEqual((await call("POST", room, "gone", {})).body, { open: 2 });
+  // The close frame itself: the local dev proxy may hold the second TCP connection open for some seconds more.
+  await until(() => [a, v].every((c) => c.ws._closeCode === 4005), "both told");
+});
+
+test("sharing changed: older tickets are over (4002), newer ones stay", async () => {
+  const { room, a } = await seededSaved();
+  const exp = now() + 3600;
+  const fresh = connect(room, { exp: exp + 100 });
+  await fresh.wait("snap");
+  assert.equal((await call("POST", room, "recheck", { minExp: "x" })).status, 400);
+  assert.deepEqual((await call("POST", room, "recheck", { minExp: exp + 50 })).body, { closed: 1 });
+  await until(() => a.code === 4002, "closed");
+  assert.equal(fresh.code, null);
+  const old = connect(room, { exp });
+  await until(() => old.code === 4002, "an old ticket does not come back");
+  assert.equal(old.frames.length, 0);
+});
+
 test("idle long enough to hibernate: roles, presence and dup memory are still there", async () => {
   const { owner, a } = await seeded();
   const v = connect(owner, { role: "viewer" });

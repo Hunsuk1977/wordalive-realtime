@@ -1,6 +1,6 @@
 /**
- * Deck room — one Durable Object ("Deck") per deck owner: the presenter's working deck, edited by
- * several people at once. Protocol: docs/presenter-live-sync.md (§2–§5) in the app repository;
+ * Deck room — one Durable Object ("Deck") per deck: an owner's working deck (room key `<owner>`) or
+ * one of their saved decks (`<owner>.<deckId>`), edited by several people at once. Protocol: docs/presenter-live-sync.md (§2–§5) in the app repository;
  * section numbers below refer to it.
  *
  * Nothing here is shared with the caption rooms (Room / Registry in index.ts): its own class, its
@@ -45,7 +45,10 @@ type Att = Peer & { at: number; exp: number };
 // ───────────────────────────── limits (§3, §5) ─────────────────────────────
 
 const ROLES: DeckRole[] = ["owner", "admin", "editor", "viewer"];
-const OWNER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+/** A room: `<owner>` (working deck; any case, as before) or `<owner>.<deckId>` (saved deck; lower case only). */
+const OWNER_RE = new RegExp(`^${UUID}$`, "i");
+const SAVED_RE = new RegExp(`^${UUID}\\.${UUID}$`);
 const SID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const KEY_RE = /^[0-9A-Za-z]*[1-9A-Za-z]$/;
 const MAX_OPS = 200;
@@ -76,6 +79,8 @@ const CLOSE_STALE = 4001;
 const CLOSE_EXPIRED = 4002;
 /** The document was put aside (live sync switched off, or the stored row is newer): start over from the row. */
 const CLOSE_RESET = 4003;
+/** The deck itself was deleted: nothing to come back to. (4004 is not used; 4008 is taken by the live view.) */
+const CLOSE_GONE = 4005;
 
 /** Item fields that are not part of `rec` (§2). */
 const NOT_REC = new Set(["id", "designSlide", "designSlideOriginal", "designHash", "bakedAt", "bakeKey", "__proto__"]);
@@ -146,7 +151,7 @@ export async function handleDeckRequest(req: Request, env: DeckEnv, url: URL): P
     return json(200, { secretSet: !!env.RT_SECRET, durableObject: room, backup });
   }
 
-  const m = url.pathname.match(/^\/deck\/([^/]+)(?:\/(ops|snapshot|row))?$/);
+  const m = url.pathname.match(/^\/deck\/([^/]+)(?:\/(ops|snapshot|row|gone|recheck))?$/);
   if (!m) return new Response("not found", { status: 404 });
   let signedOwner = "";
   try {
@@ -154,8 +159,8 @@ export async function handleDeckRequest(req: Request, env: DeckEnv, url: URL): P
   } catch {
     /* refused below */
   }
-  if (!OWNER_RE.test(signedOwner)) return new Response("bad owner", { status: 400 });
-  // The room is keyed by the lower-case id; a signature covers the id as it was sent.
+  if (!OWNER_RE.test(signedOwner) && !SAVED_RE.test(signedOwner)) return new Response("bad owner", { status: 400 });
+  // The room is keyed by the lower-case id; a signature covers the id as it was sent. (`owner` below = the room key.)
   const owner = signedOwner.toLowerCase();
   const room = env.DECKS.get(env.DECKS.idFromName(owner));
 
@@ -340,6 +345,10 @@ export class Deck extends DurableObject<DeckEnv> {
         return this.httpSnapshot();
       case "/row":
         return this.httpRow(await req.text());
+      case "/gone":
+        return this.httpGone();
+      case "/recheck":
+        return this.httpRecheck(await req.text());
     }
     return new Response("not found", { status: 404 });
   }
@@ -360,6 +369,13 @@ export class Deck extends DurableObject<DeckEnv> {
       exp: Number(q.get("exp")),
     };
     const { 0: client, 1: ws } = new WebSocketPair();
+    // Told by close code (a refused upgrade tells a browser nothing); never one of the room's sockets.
+    const closed = this.m.get("gone") === "1" ? CLOSE_GONE : att.exp < this.num("min_exp") ? CLOSE_EXPIRED : 0;
+    if (closed) {
+      ws.accept();
+      this.end(ws, closed, closed === CLOSE_GONE ? "gone" : "expired");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     this.ctx.acceptWebSocket(ws, [sid]);
     ws.serializeAttachment(att);
 
@@ -790,7 +806,7 @@ export class Deck extends DurableObject<DeckEnv> {
   }
 
   /**
-   * POST /deck/<owner>/row {"rowAt": updated_at of broadcast_decks}: the app asks before it hands
+   * POST /deck/<room>/row {"rowAt": updated_at of the deck's row}: the app asks before it hands
    * out a ticket. Everything here is backed up and yet the row is newer than that backup = the deck
    * was saved the old way since (live sync was off for a while): the row is right, so this copy is
    * put aside and the first tab seeds from the row.
@@ -802,15 +818,48 @@ export class Deck extends DurableObject<DeckEnv> {
     } catch {
       return json(400, { error: "bad" });
     }
+    // The app has just read the row: the deck is there.
+    if (!Number.isNaN(rowAt)) this.set("gone", "0");
     const backedAt = Date.parse(this.m.get("backed_at") ?? "");
     const stale = this.seeded && this.num("backed") === this.seq && rowAt > backedAt;
     if (stale) this.reset();
     return json(200, { seeded: this.seeded, reset: stale });
   }
 
+  /** POST /deck/<room>/gone: the deck was deleted. `open` = tabs that had it open (they may still want a copy). */
+  private httpGone(): Response {
+    const open = this.open().length;
+    this.reset(true);
+    return json(200, { open });
+  }
+
+  /**
+   * POST /deck/<room>/recheck {"minExp"}: who may edit this deck changed. Tickets handed out before
+   * (exp < minExp) are over: those tabs come back with a new one, whose role is looked up again, and
+   * resend what was not acked.
+   */
+  private httpRecheck(body: string): Response {
+    let minExp = 0;
+    try {
+      minExp = Number((JSON.parse(body) as { minExp?: unknown }).minExp);
+    } catch {
+      /* refused below */
+    }
+    if (!Number.isSafeInteger(minExp) || minExp <= 0 || minExp > nowSec() + 7 * 86_400) return json(400, { error: "bad" });
+    this.set("min_exp", Math.max(this.num("min_exp"), minExp));
+    let closed = 0;
+    for (const ws of this.open()) {
+      if ((ws.deserializeAttachment() as Att).exp >= minExp) continue;
+      this.end(ws, CLOSE_EXPIRED, "expired");
+      closed++;
+    }
+    return json(200, { closed });
+  }
+
   /** Put the document aside. `seq` goes on counting, so no old `since` can match the next one. */
-  private reset(): void {
+  private reset(gone = false): void {
     this.tx(() => {
+      if (gone) this.set("gone", "1");
       this.clearDoc();
       this.set("title", "");
       this.set("seeded", "0");
@@ -819,7 +868,7 @@ export class Deck extends DurableObject<DeckEnv> {
       this.set("backed_at", "");
       this.set("dirty_at", 0);
     });
-    for (const ws of this.open()) this.end(ws, CLOSE_RESET, "reset");
+    for (const ws of this.open()) this.end(ws, gone ? CLOSE_GONE : CLOSE_RESET, gone ? "gone" : "reset");
   }
 
   // ── backup (§3) ──
@@ -863,6 +912,7 @@ export class Deck extends DurableObject<DeckEnv> {
     let status = 0;
     let updatedAt = "";
     let off = false;
+    let gone = false;
     try {
       const owner = this.m.get("owner") ?? "";
       const exp = nowSec() + 300;
@@ -883,6 +933,7 @@ export class Deck extends DurableObject<DeckEnv> {
       if (status === 200 && b?.ok !== true) status = 0;
       if (typeof b?.updatedAt === "string") updatedAt = b.updatedAt;
       off = status === 409 && b?.error === "switch_off";
+      gone = status === 410 && b?.error === "gone";
     } catch {
       status = 0;
     }
@@ -891,6 +942,10 @@ export class Deck extends DurableObject<DeckEnv> {
       // Live sync was switched off for this account: the row belongs to the ordinary save again.
       console.log("deck backup: switched off, room put aside");
       return this.reset();
+    }
+    if (gone) {
+      console.log("deck backup: deck deleted, room put aside");
+      return this.reset(true);
     }
     if (status === 200) {
       this.tx(() => {
@@ -911,7 +966,8 @@ export class Deck extends DurableObject<DeckEnv> {
   }
 
   /** The DeckItems in order, exactly the app's fromDocItem: absent parts left out, never null. */
-  private backupBody(owner: string, seq: number): string {
+  private backupBody(room: string, seq: number): string {
+    const [owner, deckId] = room.split(".");
     const items = this.plan()
       .flat()
       .map((id) => {
@@ -927,6 +983,6 @@ export class Deck extends DurableObject<DeckEnv> {
         }
         return s + "}";
       });
-    return `{"ownerId":${JSON.stringify(owner)},"seq":${seq},"title":${JSON.stringify(this.title)},"items":[${items.join(",")}]}`;
+    return `{"ownerId":${JSON.stringify(owner)},${deckId ? `"deckId":${JSON.stringify(deckId)},` : ""}"seq":${seq},"title":${JSON.stringify(this.title)},"items":[${items.join(",")}]}`;
   }
 }

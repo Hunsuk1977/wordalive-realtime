@@ -48,9 +48,9 @@ Counters are best-effort and can never affect a room (all reporting is wrapped i
 
 Deploying this version adds migration `v2` (new Durable Object class `Registry`); `npx wrangler deploy` applies it.
 
-## Deck room (`/deck/<ownerId>`, `src/deck.ts`)
+## Deck room (`/deck/<ownerId>` working deck, `/deck/<ownerId>.<deckId>` saved deck; `src/deck.ts`)
 
-The presenter's working deck, edited by several people at once: one `Deck` object per deck owner, separate from the
+The presenter's decks, edited by several people at once: one `Deck` object per deck (working or saved), separate from the
 caption rooms (own class, binding `DECKS`, migration `v3`, own paths). Protocol and activation steps:
 `docs/presenter-live-sync.md` in the app repository.
 
