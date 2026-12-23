@@ -12,6 +12,7 @@
  * Never logged: slide text, names, signatures, the secret.
  */
 import { DurableObject } from "cloudflare:workers";
+import { LiveView, readSub, type LiveSub } from "./liveView";
 
 export interface DeckEnv {
   DECKS: DurableObjectNamespace<Deck>;
@@ -40,7 +41,8 @@ type Peer = {
   mode: "edit" | "present";
 };
 /** What a socket carries through hibernation. */
-type Att = Peer & { at: number; exp: number };
+type Att = Peer & { at: number; exp: number; lv?: LiveSub };
+const NO_SUB: LiveSub = { f: null, s: [] };
 
 // ───────────────────────────── limits (§3, §5) ─────────────────────────────
 
@@ -81,6 +83,8 @@ const CLOSE_EXPIRED = 4002;
 const CLOSE_RESET = 4003;
 /** The deck itself was deleted: nothing to come back to. (4004 is not used; 4008 is taken by the live view.) */
 const CLOSE_GONE = 4005;
+/** The live view was flooded by this socket (liveView.ts). */
+const CLOSE_FLOOD = 4008;
 
 /** Item fields that are not part of `rec` (§2). */
 const NOT_REC = new Set(["id", "designSlide", "designSlideOriginal", "designHash", "bakedAt", "bakeKey", "__proto__"]);
@@ -274,6 +278,15 @@ export class Deck extends DurableObject<DeckEnv> {
    */
   private readonly seeds = new Map<string, SeedStage>();
   private logChars: number | null = null;
+  /** Pointers and previews, passed on and never stored (liveView.ts). */
+  private readonly live = new LiveView<WebSocket>({
+    sockets: () =>
+      this.open().map((ws) => {
+        const a = ws.deserializeAttachment() as Att;
+        return { ws, info: { sid: a.sid, viewer: a.role === "viewer", sub: a.lv ?? NO_SUB } };
+      }),
+    send: (ws, s) => this.sendRaw(ws, s),
+  });
 
   constructor(ctx: DurableObjectState, env: DeckEnv) {
     super(ctx, env);
@@ -379,7 +392,7 @@ export class Deck extends DurableObject<DeckEnv> {
     this.ctx.acceptWebSocket(ws, [sid]);
     ws.serializeAttachment(att);
 
-    this.send(ws, { t: "hello", seq: this.seq, you: { sid, uid: att.uid, role: att.role }, peers: this.peers(), air: this.air });
+    this.send(ws, { t: "hello", seq: this.seq, you: { sid, uid: att.uid, role: att.role }, peers: this.peers(), air: this.air, lv: 1 });
     if (!this.seeded) this.send(ws, { t: "empty" });
     else if (!this.catchUp(ws, q.get("since"))) this.sendSnap([ws]);
     this.schedulePres();
@@ -432,6 +445,18 @@ export class Deck extends DurableObject<DeckEnv> {
         ws.serializeAttachment(next);
         return this.schedulePres();
       }
+      case "lv-sub": {
+        const was = att.lv ?? NO_SUB;
+        const next = readSub(f);
+        if (was.f === next.f && was.s.join(" ") === next.s.join(" ")) return;
+        ws.serializeAttachment({ ...att, lv: next } satisfies Att);
+        return this.live.changed(att.sid, was, next);
+      }
+      case "lv": {
+        const r = this.live.message(ws, { sid: att.sid, viewer: !editor, sub: att.lv ?? NO_SUB }, f, raw.length);
+        if (r === "flood") this.end(ws, CLOSE_FLOOD, "too many");
+        return;
+      }
       case "seed":
         if (!editor) return this.err(ws, "role", "viewers cannot seed");
         return this.onSeed(ws, att.sid, f, raw.length);
@@ -448,13 +473,17 @@ export class Deck extends DurableObject<DeckEnv> {
   }
 
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
-    const sid = (ws.deserializeAttachment() as Att | null)?.sid;
+    const att = ws.deserializeAttachment() as Att | null;
+    const sid = att?.sid;
     try {
       ws.close(code === 1005 || code === 1006 ? 1000 : code, "bye");
     } catch {
       /* closed already */
     }
-    if (sid && !this.open().some((s) => (s.deserializeAttachment() as Att).sid === sid)) this.dropStage(sid);
+    if (sid && !this.open().some((s) => (s.deserializeAttachment() as Att).sid === sid)) {
+      this.dropStage(sid);
+      if (att.lv) this.live.changed(sid, att.lv, null);
+    }
     this.schedulePres();
   }
   async webSocketError(): Promise<void> {

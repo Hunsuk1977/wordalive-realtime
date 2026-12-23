@@ -369,6 +369,69 @@ test("presence, on-air, same tab again, ping", async () => {
   await until(() => a.of("pres").at(-1).peers.length === 1, "left");
 });
 
+test("live view: only between tabs in the same slide, capability said, whole state for a late joiner", async () => {
+  const { owner, a } = await seeded();
+  assert.equal(a.of("hello")[0].lv, 1);
+  const b = connect(owner, { role: "editor" });
+  await b.wait("snap");
+  const lv = (c, s, m) => c.send({ t: "lv", s, ...m });
+  a.send({ t: "lv-sub", f: "a" });
+  assert.deepEqual(await a.wait("lv-who"), { t: "lv-who", s: "a", n: 0, w: 0 });
+  lv(a, "a", { c: [1, 2] });
+  b.send({ t: "lv-sub", f: "b" });
+  await sleep(150);
+  assert.equal(b.of("lv").length, 0, "nobody in another slide hears it");
+  b.send({ t: "lv-sub", f: "a" });
+  assert.deepEqual(await a.wait("lv-who", 2), { t: "lv-who", s: "a", n: 1, w: 0, new: b.sid });
+  lv(a, "a", { f: 1, l: { x: { k: "t", x: 1, t: "Filler" } }, o: ["x"], to: b.sid });
+  assert.deepEqual((await b.wait("lv")).m, [{ f: 1, l: { x: { k: "t", x: 1, t: "Filler" } }, o: ["x"], sid: a.sid }]);
+  // Many small changes become few frames; the last value wins.
+  for (let i = 0; i < 20; i++) lv(a, "a", { c: [i, i], l: { x: { x: i } }, secret: 1 });
+  await until(() => b.of("lv").at(-1).m[0].l?.x?.x === 19, "last value");
+  assert.ok(b.of("lv").length < 8, `coalesced: ${b.of("lv").length}`);
+  assert.equal(JSON.stringify(b.frames).includes("secret"), false);
+  assert.equal(a.of("lv").length, 0, "never back to the sender");
+  // A slide looked at small: a still now and then, no pointer.
+  const c = connect(owner, { role: "editor" });
+  await c.wait("snap");
+  c.send({ t: "lv-sub", f: null, s: ["a"] });
+  await until(() => a.of("lv-who").at(-1).w === 1, "watched small");
+  for (let i = 0; i < 12; i++) {
+    lv(a, "a", { c: [i, 1], l: { x: { y: i } } });
+    await sleep(50);
+  }
+  await until(() => c.of("lv").at(-1)?.m[0].l.x.y === 11, "still");
+  assert.ok(c.of("lv").length <= 3);
+  assert.ok(c.of("lv").every((f) => f.m[0].c === undefined));
+  // Gone = the preview goes, and nobody watches any more.
+  const seq = (await snapshot(owner)).seq;
+  a.ws.terminate();
+  await until(() => b.of("lv").at(-1).m[0].end === "gone", "gone");
+  await until(() => b.of("lv-who").at(-1).n === 0, "alone again");
+  assert.equal(seq, 1, "nothing of it was an op");
+  assert.ok(!JSON.stringify(backupsOf(owner)).includes("lv"));
+});
+
+test("live view: limits — a viewer only points, too big and too many are dropped, a flood is cut off", async () => {
+  const { owner, a } = await seeded();
+  const v = connect(owner, { role: "viewer" });
+  await v.wait("snap");
+  for (const c of [a, v]) c.send({ t: "lv-sub", f: "a" });
+  await until(() => a.of("lv-who").at(-1)?.n === 1, "both in");
+  v.send({ t: "lv", s: "a", c: [5, 5], l: { x: { x: 1 } }, w: { title: "no" } });
+  assert.deepEqual((await a.wait("lv")).m, [{ c: [5, 5], sid: v.sid }]);
+  a.send({ t: "lv", s: "a", l: { x: { t: "z".repeat(13_000) } } });
+  a.send({ t: "lv", s: "b", c: [1, 1] });
+  await sleep(100);
+  assert.equal(v.of("lv").length, 0);
+  a.send({ t: "lv", s: "a", f: 1, l: { x: { t: "z".repeat(13_000) } } });
+  await v.wait("lv");
+  for (let i = 0; i < 1300; i++) if (a.ws.readyState === 1) a.send({ t: "lv", s: "a", c: [i, 0] });
+  await until(() => a.code === 4008, "flood cut off");
+  assert.ok(v.of("lv").length < 90, `passed on: ${v.of("lv").length}`);
+  assert.equal((await snapshot(owner)).seq, 1);
+});
+
 test("a ticket that ran out: closed with 4002 at the next message, nothing applied", async () => {
   const { owner } = await seeded();
   const b = connect(owner, { exp: now() + 2 });

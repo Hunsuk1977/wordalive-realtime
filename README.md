@@ -57,3 +57,6 @@ caption rooms (own class, binding `DECKS`, migration `v3`, own paths). Protocol 
 - `BACKUP_URL` (in `wrangler.toml`, not the dashboard: a deploy overwrites dashboard variables) — the app's `/api/deck-backup`.
 - `GET /deck-diag` — after a deploy: `{secretSet, durableObject: "ok", backup: "wordalive.app/api/deck-backup"}`.
 - `npm test` — starts its own local worker and backup receiver; nothing outside this machine is touched.
+- Live view (`src/liveView.ts`): pointers, selections and unsaved previews between tabs that are in the same slide. Passed
+  on, never stored; nothing flows (and the object may hibernate) while nobody else is in the slide. Clients find it by
+  `"lv":1` in `hello`; tabs that never subscribe get nothing new.
