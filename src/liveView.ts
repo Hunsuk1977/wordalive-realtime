@@ -35,6 +35,8 @@ export function readSub(f: Json): LiveSub {
 
 /** `b` after `a` as one message: the last value wins, per layer field; a whole state or an end replaces what was before it. */
 export function mergeLive(a: Json | undefined, b: Json): Json {
+  // Applied, then left the slide: "applied" is the one that counts (the preview waits for the saved slide).
+  if (a?.end === "applied" && b.end === "away") return a;
   if (!a || b.f || b.end) return b.end && a?.c !== undefined && b.c === undefined && b.end !== "gone" ? { ...b, c: a.c } : b;
   const out: Json = { ...a, ...b };
   if (isObj(a.l) && isObj(b.l)) {
