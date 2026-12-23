@@ -47,3 +47,13 @@ Without the key the path answers 404. Days are UTC. `/selftest` and `/diag` room
 Counters are best-effort and can never affect a room (all reporting is wrapped in try/catch).
 
 Deploying this version adds migration `v2` (new Durable Object class `Registry`); `npx wrangler deploy` applies it.
+
+## Deck room (`/deck/<ownerId>`, `src/deck.ts`)
+
+The presenter's working deck, edited by several people at once: one `Deck` object per deck owner, separate from the
+caption rooms (own class, binding `DECKS`, migration `v3`, own paths). Protocol and activation steps:
+`docs/presenter-live-sync.md` in the app repository.
+
+- `BACKUP_URL` (in `wrangler.toml`, not the dashboard: a deploy overwrites dashboard variables) — the app's `/api/deck-backup`.
+- `GET /deck-diag` — after a deploy: `{secretSet, durableObject: "ok", backup: "wordalive.app/api/deck-backup"}`.
+- `npm test` — starts its own local worker and backup receiver; nothing outside this machine is touched.

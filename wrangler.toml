@@ -5,6 +5,8 @@ compatibility_date = "2026-09-01"
 # Only the published app (and Lovable previews) may open sockets.
 [vars]
 ALLOWED_ORIGINS = "https://wordalive.app,https://www.wordalive.app,https://wordalive.live,https://www.wordalive.live,*.lovable.app"
+# The presenter's deck room (src/deck.ts) posts its backup here. The app route checks an HMAC made with RT_SECRET.
+BACKUP_URL = "https://wordalive.app/api/deck-backup"
 
 [[durable_objects.bindings]]
 name = "ROOMS"
@@ -14,6 +16,10 @@ class_name = "Room"
 name = "STATS"
 class_name = "Registry"
 
+[[durable_objects.bindings]]
+name = "DECKS"
+class_name = "Deck"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room"]
@@ -21,5 +27,9 @@ new_sqlite_classes = ["Room"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["Registry"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["Deck"]
 
 # RT_SECRET is set as a secret (dashboard → Settings → Variables and Secrets), never committed.

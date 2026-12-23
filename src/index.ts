@@ -24,7 +24,11 @@
  * without waking (hibernation-friendly, not billed as a message).
  */
 
-export interface Env {
+import { handleDeckRequest, type DeckEnv } from "./deck";
+// The presenter's deck room (deck.ts): its own class, binding and paths; the caption rooms below do not know it.
+export { Deck } from "./deck";
+
+export interface Env extends DeckEnv {
   ROOMS: DurableObjectNamespace;
   /** Single "registry" object that collects per-room usage counters for /stats. */
   STATS: DurableObjectNamespace;
@@ -119,6 +123,7 @@ export default {
     const url = new URL(req.url);
 
     if (url.pathname === "/health") return new Response("ok");
+    if (url.pathname === "/deck-diag" || url.pathname.startsWith("/deck/")) return handleDeckRequest(req, env, url);
     if (url.pathname === "/diag") {
       // No secrets revealed: only whether one is set, its length, and an 8-char hash prefix to compare.
       const secret = env.RT_SECRET ?? "";
