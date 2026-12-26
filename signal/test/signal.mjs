@@ -32,10 +32,13 @@ before(async () => {
   );
   await until(async () => (await fetch(`http://127.0.0.1:${PORT}/health`).catch(() => null))?.ok, "worker up", 60_000);
 }, { timeout: 70_000 });
-after(() => {
-  try {
-    process.kill(-child.pid, "SIGTERM");
-  } catch {}
+after(async () => {
+  for (const sig of ["SIGTERM", "SIGKILL"]) {
+    try {
+      process.kill(-child.pid, sig);
+    } catch {}
+    await sleep(500);
+  }
   fs.rmSync(store, { recursive: true, force: true });
 });
 
@@ -53,8 +56,8 @@ function join(name, k, { c = crypto.randomUUID(), origin = "https://wordalive.ap
       if (f.k) f.m.length ? (s.p[f.k] = f.m) : delete s.p[f.k];
     } else s.frames.push(raw);
   });
-  ws.on("close", (code) => (s.closed = code));
-  ws.on("unexpected-response", (_q, r) => (s.status = r.statusCode));
+  ws.on("close", (code) => ((s.closed = code), clearInterval(iv)));
+  ws.on("unexpected-response", (q, r) => ((s.status = r.statusCode), clearInterval(iv), q.destroy()));
   ws.on("error", () => clearInterval(iv));
   s.up = () => until(() => s.hello, `${k} up`);
   s.track = (m) => ws.send(JSON.stringify({ t: "p", m }));
