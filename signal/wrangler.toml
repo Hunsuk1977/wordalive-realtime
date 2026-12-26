@@ -1,0 +1,23 @@
+# wordalive-signal — the 리모컨 / 찬양팀 / piano-link rooms. Its OWN Worker: the caption relay at the
+# repository root (wordalive-realtime) is not touched by a deploy of this folder, nor the other way round.
+# Cloudflare Workers Builds: Root directory `signal`, deploy command `npx wrangler deploy`.
+name = "wordalive-signal"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+# Channel names are the credential and appear in the request path, so request logs stay off.
+[observability]
+enabled = false
+
+[vars]
+ALLOWED_ORIGINS = "https://wordalive.app,https://www.wordalive.app,https://wordalive.live,https://www.wordalive.live,*.lovable.app"
+
+[[durable_objects.bindings]]
+name = "CHANNELS"
+class_name = "Channel"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Channel"]

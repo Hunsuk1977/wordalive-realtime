@@ -1,0 +1,12 @@
+{
+  "name": "wordalive-signal",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": { "test": "node --test test/signal.mjs", "typecheck": "tsc --noEmit" },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261003.1",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.147.0",
+    "ws": "^8.22.0"
+  }
+}
